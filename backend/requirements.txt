@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+sse-starlette
+pydantic
+pydantic-settings
+pyyaml
+pymongo
+elasticsearch[async]
+neo4j
+redis
+pytest
+pytest-asyncio
+httpx
+locust
