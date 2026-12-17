@@ -1,0 +1,99 @@
+# Порти на хості змінюються змінними MONGOS_A_PORT, MONGOS_B_PORT, ES_PORT, REDIS_PORT (напр., якщо 27017 зайнятий локальною MongoDB).
+# Згенеровано: 4 «сервери» (A–D), 3 шарди × 3 репліки, config-RS (3), 2 mongos, ES, Redis.
+# Кожен контейнер srv<X>-<shard> імітує процес mongod на сервері X. Падіння сервера X = зупинка всіх srv<X>-*.
+# Розклад: sh1 на A,B,C · sh2 на B,C,D · sh3 на A,C,D · config на A,B,D → втрата будь-якого одного сервера
+# лишає кожному replica set більшість (2 із 3) і кластер працює.
+x-mongo: &mongo
+  image: mongo:7.0
+  restart: unless-stopped
+
+services:
+  srvA-sh1:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh1 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvA-sh1:/data/db']
+  srvA-sh3:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh3 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvA-sh3:/data/db']
+  srvB-sh1:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh1 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvB-sh1:/data/db']
+  srvB-sh2:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh2 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvB-sh2:/data/db']
+  srvC-sh1:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh1 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvC-sh1:/data/db']
+  srvC-sh2:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh2 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvC-sh2:/data/db']
+  srvC-sh3:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh3 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvC-sh3:/data/db']
+  srvD-sh2:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh2 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvD-sh2:/data/db']
+  srvD-sh3:
+    <<: *mongo
+    command: mongod --shardsvr --replSet sh3 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvD-sh3:/data/db']
+  srvA-cfg:
+    <<: *mongo
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvA-cfg:/data/db']
+  srvB-cfg:
+    <<: *mongo
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvB-cfg:/data/db']
+  srvD-cfg:
+    <<: *mongo
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25
+    volumes: ['srvD-cfg:/data/db']
+  mongos-a:
+    <<: *mongo
+    command: mongos --configdb cfg/srvA-cfg:27019,srvB-cfg:27019,srvD-cfg:27019 --port 27017 --bind_ip_all
+    ports: ['${MONGOS_A_PORT:-27017}:27017']
+    depends_on: [srvA-cfg, srvB-cfg, srvD-cfg]
+  mongos-b:
+    <<: *mongo
+    command: mongos --configdb cfg/srvA-cfg:27019,srvB-cfg:27019,srvD-cfg:27019 --port 27017 --bind_ip_all
+    ports: ['${MONGOS_B_PORT:-27018}:27017']
+    depends_on: [srvA-cfg, srvB-cfg, srvD-cfg]
+  elasticsearch:
+    build: ./elasticsearch   # образ з плагіном analysis-ukrainian
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports: ['${ES_PORT:-9200}:9200']
+    volumes: ['es-data:/usr/share/elasticsearch/data']
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports: ['${REDIS_PORT:-6379}:6379']
+    volumes: ['redis-data:/data']
+    restart: unless-stopped
+
+volumes:
+  srvA-sh1:
+  srvA-sh3:
+  srvB-sh1:
+  srvB-sh2:
+  srvC-sh1:
+  srvC-sh2:
+  srvC-sh3:
+  srvD-sh2:
+  srvD-sh3:
+  srvA-cfg:
+  srvB-cfg:
+  srvD-cfg:
+  es-data:
+  redis-data:
