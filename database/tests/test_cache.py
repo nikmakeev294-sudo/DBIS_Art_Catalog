@@ -3,9 +3,7 @@ import time
 
 import redis
 
-from bookdb.cache import make_client
-
-from bookdb.cache import QueryCache
+from artdb.cache import QueryCache, make_client
 
 
 def test_miss_then_hit(rclient):
@@ -14,7 +12,8 @@ def test_miss_then_hit(rclient):
     assert c.get_or_compute("k", f) == {"v": [1, 2]}
     assert c.get_or_compute("k", f) == {"v": [1, 2]}
     assert len(calls) == 1
-    assert c.stats()["hit"] == 1 and c.stats()["miss"] == 1
+    st = c.stats()
+    assert st["hits"] == 1 and st["misses"] == 1 and st["hit_rate"] == 0.5 and st["available"]
 
 
 def test_empty_result_is_cached_too(rclient):
@@ -57,7 +56,7 @@ def test_single_flight_computes_once(rclient):
     assert results == ["ok"] * 8
     assert len(calls) == 1
     st = c.stats()
-    assert st["miss"] == 1 and st["hit"] == 7        # miss — лише потік, що ходив у «БД»
+    assert st["misses"] == 1 and st["hits"] == 7        # miss — лише потік, що ходив у «БД»
 
 
 def test_fail_open_when_redis_down_is_fast():
@@ -65,12 +64,13 @@ def test_fail_open_when_redis_down_is_fast():
     t0 = time.time()
     assert c.get_or_compute("k", lambda: "from-db") == "from-db"
     assert c.get_or_compute("k", lambda: "from-db") == "from-db"
-    assert c.stats()["available"] is False
+    st = c.stats()
+    assert st["available"] is False and st["breaker"]["state"] == "open"
     assert time.time() - t0 < 3
 
 
 def test_circuit_breaker_skips_redis_during_cooldown_then_recovers(redis_server):
-    c = QueryCache(redis.Redis(port=redis_server, decode_responses=True), cooldown=0.3)
+    c = QueryCache(redis.Redis(**redis_server, decode_responses=True), cooldown=0.3)
     c._fail("simulated outage")
     calls = []
     assert c.get_or_compute("cb", lambda: calls.append(1) or "v") == "v"
@@ -118,3 +118,28 @@ def test_waiter_stops_waiting_when_redis_goes_down(rclient):
     t0 = time.time()
     assert c.get_or_compute("k", lambda: "db") == "db"
     assert time.time() - t0 < 2
+
+
+def test_cacheable_predicate_skips_degraded_results(rclient):
+    c, calls = QueryCache(rclient), []
+    deg = lambda: calls.append(1) or {"items": [], "degraded": True}
+    ok = lambda v: not v.get("degraded")
+    c.get_or_compute("k", deg, cacheable=ok); c.get_or_compute("k", deg, cacheable=ok)
+    assert len(calls) == 2                       # деградовану відповідь не закешовано
+    full = lambda: calls.append(1) or {"items": [1], "degraded": False}
+    c.get_or_compute("k", full, cacheable=ok); c.get_or_compute("k", full, cacheable=ok)
+    assert len(calls) == 3
+
+
+def test_reset_stats_and_ping(rclient):
+    c = QueryCache(rclient)
+    c.get_or_compute("k", lambda: 1); c.get_or_compute("k", lambda: 1)
+    c.reset_stats()
+    assert c.stats()["hits"] == 0 and c.ping_ms() >= 0
+
+
+def test_datetime_values_are_serialised(rclient):
+    from datetime import datetime, timezone
+    c = QueryCache(rclient)
+    v = c.get_or_compute("dt", lambda: {"at": datetime(2026, 1, 1, tzinfo=timezone.utc)})
+    assert c.get("dt") == {"at": "2026-01-01 00:00:00+00:00"} and "at" in v

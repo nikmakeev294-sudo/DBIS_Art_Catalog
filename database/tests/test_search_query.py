@@ -1,31 +1,81 @@
+import json
+
 import pytest
+from elastic_transport import ApiResponseMeta, HttpHeaders, NodeConfig
+from elasticsearch import NotFoundError
 
-from bookdb.search import BookSearch, MAX_PAGE_SIZE, build_search_body
+from artdb.normalize import MAX_PAGE_SIZE, normalize_query
+from artdb.search import MAPPING_PATH, ArtSearch, build_search_body, to_es
+from conftest import art
 
 
-def test_text_query_has_boosts_and_highlight():
-    b = build_search_body("війна")
+def test_query_is_normalized_and_spans_all_text_fields():
+    b = build_search_body("Пейзажі МОНЕ")
     mm = b["query"]["bool"]["must"][0]["multi_match"]
-    assert mm["fields"] == ["title^3", "authors^2", "synopsis"] and mm["fuzziness"] == "AUTO"
-    assert b["highlight"]["pre_tags"] == ["<mark>"]
-    assert b["highlight"]["fields"]["synopsis"]["number_of_fragments"] == 2
+    assert mm["query"] == normalize_query("моне пейзаж") == "моне пейзаж"       # той самий текст, що в ключі кешу
+    assert mm["fields"] == ["title^3", "artist_name^2", "museum_name^2", "description"]
+    assert mm["type"] == "cross_fields" and mm["operator"] == "and"
+    assert b["track_total_hits"] is True
 
 
-def test_empty_query_is_match_all_without_highlight():
+def test_empty_query_is_match_all_sorted_by_year_without_highlight():
     b = build_search_body("   ")
     assert b["query"]["bool"]["must"] == [{"match_all": {}}] and "highlight" not in b
+    assert b["sort"] == [{"year": {"order": "asc"}}, {"id": {"order": "asc"}}]
 
 
-def test_filters():
-    b = build_search_body("x", genres=["роман"], year_from=1990, year_to=2000)
-    assert {"terms": {"genres": ["роман"]}} in b["query"]["bool"]["filter"]
-    assert {"range": {"year": {"gte": 1990, "lte": 2000}}} in b["query"]["bool"]["filter"]
+def test_filters_are_case_insensitive_terms_and_year_range():
+    f = build_search_body("x", style=" Імпресіонізм ", material="ОЛІЯ", country="Франція",
+                          year_from=1870, year_to="1900")["query"]["bool"]["filter"]
+    assert {"term": {"style": "імпресіонізм"}} in f and {"term": {"material": "олія"}} in f
+    assert {"term": {"country": "франція"}} in f and {"range": {"year": {"gte": 1870, "lte": 1900}}} in f
+    assert build_search_body("x", style="", material=None)["query"]["bool"]["filter"] == []
 
 
-def test_pagination_and_limits():
-    assert build_search_body("x", page=3, size=10)["from"] == 20
-    assert build_search_body("x", page=0, size=0)["from"] == 0 and build_search_body("x", page=0, size=0)["size"] == 1
-    assert build_search_body("x", size=10_000)["size"] == MAX_PAGE_SIZE
+@pytest.mark.parametrize("sort,expected", [
+    (None, [{"_score": {"order": "desc"}}, {"id": {"order": "asc"}}]),
+    ("relevance", [{"_score": {"order": "desc"}}, {"id": {"order": "asc"}}]),
+    ("year", [{"year": {"order": "asc"}}, {"id": {"order": "asc"}}]),
+    ("-year", [{"year": {"order": "desc"}}, {"id": {"order": "desc"}}]),
+    ("title", [{"title.raw": {"order": "asc"}}, {"id": {"order": "asc"}}]),
+    ("-title", [{"title.raw": {"order": "desc"}}, {"id": {"order": "desc"}}])])
+def test_sorting_always_has_id_tiebreaker(sort, expected):
+    assert build_search_body("пейзаж", sort=sort)["sort"] == expected
+
+
+def test_pagination_from_one_and_limits():
+    assert build_search_body("x", page=3, page_size=10)["from"] == 20
+    b = build_search_body("x", page=0, page_size=0)
+    assert b["from"] == 0 and b["size"] == 1
+    assert build_search_body("x", page_size=10_000)["size"] == MAX_PAGE_SIZE
+    build_search_body("x", page=100, page_size=100)              # from=9900 + 100 = 10000: можна
+    with pytest.raises(ValueError):
+        build_search_body("x", page=101, page_size=100)
+
+
+def test_highlight_is_html_encoded_on_all_text_fields():
+    h = build_search_body("x")["highlight"]
+    assert h["encoder"] == "html" and h["pre_tags"] == ["<mark>"]
+    assert set(h["fields"]) == {"description", "title", "artist_name", "museum_name"}
+
+
+def test_mapping_fields_match_backend_model_and_analyzer_switch():
+    cfg = json.loads(MAPPING_PATH.read_text(encoding="utf-8"))
+    props = cfg["mappings"]["properties"]
+    assert set(props) == {"id", "title", "year", "style", "material", "country", "description",
+                          "artist_id", "artist_name", "museum_id", "museum_name", "created_at"}
+    assert props["style"]["normalizer"] == "lc" and props["title"]["analyzer"] == "ukrainian"
+    alt = ArtSearch(None, analyzer="standard").mapping()["mappings"]["properties"]
+    assert alt["description"]["analyzer"] == "standard"
+
+
+def test_to_es_uses_same_id_and_iso_dates():
+    from artdb import mongo_store as ms
+    doc = ms.to_doc(art(1))                               # документ із Mongo (_id, datetime, *_lc)
+    src = to_es(doc)
+    assert src["id"] == "id0001" and src["created_at"].startswith("2026-12-17T10:00:00")
+    assert "style_lc" not in src and "_id" not in src
+    assert to_es(art(2))["id"] == "id0002"               # dict бекенду з id
 
 
 class FakeIndices:
@@ -33,60 +83,41 @@ class FakeIndices:
 
 
 class FakeES:
-    """Заглушка клієнта ES 8: перевіряє, що BookSearch розбирає відповідь і передає параметри."""
     def __init__(self, resp): self.resp, self.calls, self.indices = resp, [], FakeIndices()
 
     def search(self, **kw):
         self.calls.append(kw); return self.resp
 
 
-def test_search_parses_hits_and_highlights():
-    resp = {"took": 4, "hits": {"total": {"value": 1}, "hits": [
-        {"_id": "42", "_score": 3.1, "_source": {"title": "Війна і мир", "authors": ["Толстой"], "genres": ["роман"], "year": 1869},
-         "highlight": {"synopsis": ["про <mark>війну</mark>"], "title": ["<mark>Війна</mark> і мир"]}}]}}
+def _hit(i, name, **hl):
+    src = dict(art(i, title=name))
+    return {"_id": src["id"], "_score": 2.5, "_source": src, **({"highlight": hl} if hl else {})}
+
+
+def test_search_parses_hits_highlights_and_pages():
+    resp = {"took": 4, "hits": {"total": {"value": 23}, "hits": [
+        _hit(1, "Враження", title=["<mark>Враження</mark>"], description=["… <mark>пейзаж</mark> …"])]}}
     es = FakeES(resp)
-    out = BookSearch(es, "books").search("війну", page=2, size=5)
-    assert es.calls[0]["from_"] == 5 and es.calls[0]["size"] == 5 and es.calls[0]["index"] == "books"
-    assert out["total"] == 1 and out["took_ms"] == 4
-    assert out["hits"][0]["snippets"] == ["про <mark>війну</mark>"]
-    assert out["hits"][0]["title_html"].startswith("<mark>")
+    out = ArtSearch(es, "artworks").search("враження", style="Імпресіонізм", page=2, page_size=5)
+    call = es.calls[0]
+    assert call["from_"] == 5 and call["size"] == 5 and call["index"] == "artworks" and call["track_total_hits"]
+    assert out["total"] == 23 and out["pages"] == 5 and out["page"] == 2 and out["took_ms"] == 4
+    it = out["items"][0]
+    assert it["id"] == "id0001" and it["title_html"] == "<mark>Враження</mark>" and it["snippets"]
+    assert it["artist_name_html"] == "Художник a001" and out["source"] == "elasticsearch" and not out["degraded"]
 
 
-def test_search_without_highlight_falls_back_to_plain_title():
-    resp = {"hits": {"total": {"value": 1}, "hits": [{"_id": "1", "_score": 1.0, "_source": {"title": "Т"}}]}}
-    out = BookSearch(FakeES(resp)).search("")
-    assert out["hits"][0]["title_html"] == "Т" and out["hits"][0]["snippets"] == []
+def test_fallback_html_is_escaped():
+    resp = {"hits": {"total": {"value": 1}, "hits": [_hit(1, "<script>alert(1)</script> & co")]}}
+    out = ArtSearch(FakeES(resp)).search("")
+    assert out["items"][0]["title_html"] == "&lt;script&gt;alert(1)&lt;/script&gt; &amp; co"
+    assert out["items"][0]["snippets"] == []
 
 
-def test_genres_are_canonicalised_in_query():
-    b = build_search_body("x", genres=["Роман", "роман"])
-    assert {"terms": {"genres": ["роман"]}} in b["query"]["bool"]["filter"]
-
-
-def test_highlight_uses_html_encoder():
-    assert build_search_body("x")["highlight"]["encoder"] == "html"
-
-
-def test_deep_pagination_rejected():
-    build_search_body("x", page=100, size=100)                 # from=9900, size=100 → рівно 10000: можна
-    with pytest.raises(ValueError):
-        build_search_body("x", page=101, size=100)
-
-
-def test_fallback_title_is_html_escaped():
-    resp = {"hits": {"total": {"value": 1}, "hits": [{"_id": "1", "_score": 1.0,
-            "_source": {"title": "<script>alert(1)</script> & co"}}]}}
-    out = BookSearch(FakeES(resp)).search("")
-    assert out["hits"][0]["title_html"] == "&lt;script&gt;alert(1)&lt;/script&gt; &amp; co"
-
-
-def test_not_found_index_returns_full_shape():
-    from elastic_transport import ApiResponseMeta, HttpHeaders, NodeConfig
-    from elasticsearch import NotFoundError
-
+def test_missing_index_raises_so_facade_can_fall_back():
     class Missing(FakeES):
         def search(self, **kw):
             meta = ApiResponseMeta(404, "1.1", HttpHeaders(), 0.0, NodeConfig("http", "x", 9200))
             raise NotFoundError("no index", meta, {})
-    out = BookSearch(Missing({})).search("x", page=2, size=5)
-    assert out == {"total": 0, "page": 2, "size": 5, "took_ms": 0, "hits": []}
+    with pytest.raises(NotFoundError):
+        ArtSearch(Missing({})).search("x")

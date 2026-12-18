@@ -5,9 +5,10 @@
 * версія кешу: invalidate_all() миттєво «знецінює» всі ключі за O(1), без KEYS *;
   версія читається ОДИН раз на виклик get_or_compute — пізніший invalidate не дозволить записати старе значення під новою версією;
 * lock має токен власника (compare-and-delete), тому довгий compute не знімає чужий lock;
-* лічильники hit/miss у Redis: miss = лише потік, що реально звертається до БД; той, хто дочекався чужого результату, — hit;
-* circuit breaker: після помилки Redis кеш вимикається на `cooldown` секунд.
-НЕ викликайте invalidate_all() на кожен батч генератора: hit ratio впаде майже до нуля.
+* лічильники hits/misses у Redis (спільні для всіх процесів бекенду): miss = лише потік, що реально звертається до БД;
+* circuit breaker: після помилки Redis кеш вимикається на `cooldown` секунд; короткі таймаути з'єднання (0.3/0.5 с);
+* `cacheable(value)` — можна не кешувати відповідь (напр., деградовану відповідь із запасного рушія пошуку).
+invalidate_all() викликається після update/delete; НЕ викликайте його на кожен батч генератора (hit rate впаде до нуля).
 """
 import json
 import logging
@@ -18,7 +19,9 @@ from typing import Callable
 
 import redis
 
-log = logging.getLogger("bookdb.cache")
+from .breaker import Breaker
+
+log = logging.getLogger("artdb.cache")
 
 _UNLOCK = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
 
@@ -30,18 +33,16 @@ def make_client(url: str) -> redis.Redis:
 
 
 class QueryCache:
-    def __init__(self, client: redis.Redis, ttl: int = 300, prefix: str = "bs", lock_ttl: int = 10,
+    def __init__(self, client: redis.Redis, ttl: int = 60, prefix: str = "art", lock_ttl: int = 10,
                  wait_s: float = 2.0, cooldown: float = 5.0):
         self.r, self.ttl, self.p, self.lock_ttl, self.wait_s = client, ttl, prefix, lock_ttl, wait_s
-        self.cooldown, self._down_until = cooldown, 0.0
+        self.breaker = Breaker("redis", cooldown)
 
-    # --- circuit breaker
     def _up(self) -> bool:
-        return time.time() >= self._down_until
+        return self.breaker.allow()
 
     def _fail(self, e) -> None:
-        self._down_until = time.time() + self.cooldown
-        log.warning("redis unavailable, cache bypassed for %.0fs: %s", self.cooldown, e)
+        self.breaker.fail(e)
 
     # --- ключі (версія передається явно)
     def _version(self) -> str:
@@ -79,7 +80,7 @@ class QueryCache:
             return
         ttl = int(self.ttl * random.uniform(0.9, 1.1))
         try:
-            self.r.set(self._k(ver, key), json.dumps(value, ensure_ascii=False), ex=max(ttl, 1))
+            self.r.set(self._k(ver, key), json.dumps(value, ensure_ascii=False, default=str), ex=max(ttl, 1))
         except redis.RedisError as e:
             self._fail(e)
 
@@ -90,7 +91,8 @@ class QueryCache:
     def set(self, key: str, value) -> None:
         self._set(self._version(), key, value)
 
-    def get_or_compute(self, key: str, compute: Callable[[], object]):
+    def get_or_compute(self, key: str, compute: Callable[[], object],
+                       cacheable: Callable[[object], bool] | None = None):
         if not self._up():                       # Redis «лежить» — без блокувань, одразу в БД
             return compute()
         ver = self._version()                    # одна версія на весь виклик
@@ -115,7 +117,8 @@ class QueryCache:
         self._count("miss")                      # у БД ходить лише цей потік
         try:
             value = compute()
-            self._set(ver, key, value)
+            if cacheable is None or cacheable(value):
+                self._set(ver, key, value)
             return value
         finally:
             if got_lock and self._up():
@@ -132,14 +135,30 @@ class QueryCache:
         except redis.RedisError as e:
             self._fail(e)
 
+    def reset_stats(self) -> None:
+        if self._up():
+            try:
+                self.r.delete(f"{self.p}:stat:hit", f"{self.p}:stat:miss")
+            except redis.RedisError as e:
+                self._fail(e)
+
+    def ping_ms(self) -> float:
+        """Затримка PING у мс; кидає redis.RedisError, якщо Redis недоступний."""
+        t0 = time.perf_counter()
+        self.r.ping()
+        return round((time.perf_counter() - t0) * 1000, 2)
+
     def stats(self) -> dict:
+        out = {"hits": 0, "misses": 0, "hit_rate": 0.0, "available": False, "breaker": self.breaker.state()}
         if not self._up():
-            return {"hit": 0, "miss": 0, "ratio": 0.0, "available": False}
+            return out
         try:
-            hit = int(self.r.get(f"{self.p}:stat:hit") or 0)
-            miss = int(self.r.get(f"{self.p}:stat:miss") or 0)
+            hits = int(self.r.get(f"{self.p}:stat:hit") or 0)
+            misses = int(self.r.get(f"{self.p}:stat:miss") or 0)
         except redis.RedisError as e:
             self._fail(e)
-            return {"hit": 0, "miss": 0, "ratio": 0.0, "available": False}
-        total = hit + miss
-        return {"hit": hit, "miss": miss, "ratio": round(hit / total, 3) if total else 0.0, "available": True}
+            out["breaker"] = self.breaker.state()
+            return out
+        total = hits + misses
+        out.update(hits=hits, misses=misses, hit_rate=round(hits / total, 3) if total else 0.0, available=True)
+        return out
