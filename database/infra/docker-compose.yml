@@ -1,0 +1,139 @@
+# Кластер «Art Catalog». Два профілі (обов'язково вказати один):
+#   docker compose -p art-catalog-full --profile full up -d --build   — 4 «сервери» A–D: 3 шарди × 3 репліки + config RS (3) + 2 mongos   (≈6 ГБ ОЗП)
+#   docker compose -p art-catalog-lite --profile lite up -d --build   — 3 шарди × 1 вузол + config (1) + 1 mongos, без реплікації      (≈3 ГБ ОЗП)
+# Elasticsearch і Redis запускаються в обох профілях. Порти хоста: MONGOS_A_PORT, MONGOS_B_PORT, ES_PORT, REDIS_PORT.
+# Full: кожен контейнер srv<X>-<rs> імітує процес mongod на сервері X; падіння сервера X = зупинка всіх srv<X>-*.
+# Розклад: sh1 на A,B,C · sh2 на B,C,D · sh3 на A,C,D · cfg на A,B,D → після втрати БУДЬ-ЯКОГО одного сервера
+# кожен replica set має 2 з 3 вузлів (більшість), обирає primary і приймає запис.
+# Ініціалізація після запуску:  python -m scripts.cluster init --mode full|lite   (з папки database/)
+name: art-catalog
+
+x-mongod: &mongod
+  image: mongo:7.0
+  restart: unless-stopped
+  profiles: ["full"]
+
+x-mongod-lite: &mongod-lite
+  image: mongo:7.0
+  restart: unless-stopped
+  profiles: ["lite"]
+
+services:
+  srvA-sh1:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh1 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvA-sh1:/data/db']
+  srvA-sh3:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh3 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvA-sh3:/data/db']
+  srvA-cfg:
+    <<: *mongod
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 256
+    volumes: ['srvA-cfg:/data/db']
+  srvB-sh1:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh1 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvB-sh1:/data/db']
+  srvB-sh2:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh2 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvB-sh2:/data/db']
+  srvB-cfg:
+    <<: *mongod
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 256
+    volumes: ['srvB-cfg:/data/db']
+  srvC-sh1:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh1 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvC-sh1:/data/db']
+  srvC-sh2:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh2 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvC-sh2:/data/db']
+  srvC-sh3:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh3 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvC-sh3:/data/db']
+  srvD-sh2:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh2 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvD-sh2:/data/db']
+  srvD-sh3:
+    <<: *mongod
+    command: mongod --shardsvr --replSet sh3 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 512
+    volumes: ['srvD-sh3:/data/db']
+  srvD-cfg:
+    <<: *mongod
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 256
+    volumes: ['srvD-cfg:/data/db']
+  mongos-a:
+    <<: *mongod
+    command: mongos --configdb cfg/srvA-cfg:27019,srvB-cfg:27019,srvD-cfg:27019 --port 27017 --bind_ip_all
+    ports: ['127.0.0.1:${MONGOS_A_PORT:-27017}:27017']
+    depends_on: [srvA-cfg, srvB-cfg, srvD-cfg]
+  mongos-b:
+    <<: *mongod
+    command: mongos --configdb cfg/srvA-cfg:27019,srvB-cfg:27019,srvD-cfg:27019 --port 27017 --bind_ip_all
+    ports: ['127.0.0.1:${MONGOS_B_PORT:-27018}:27017']
+    depends_on: [srvA-cfg, srvB-cfg, srvD-cfg]
+
+  # --- lite: та сама логіка шардування (3 шарди, hashed(_id)), але по одному вузлу на replica set
+  lite-sh1:
+    <<: *mongod-lite
+    command: mongod --shardsvr --replSet sh1 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 256
+    volumes: ['lite-sh1:/data/db']
+  lite-sh2:
+    <<: *mongod-lite
+    command: mongod --shardsvr --replSet sh2 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 256
+    volumes: ['lite-sh2:/data/db']
+  lite-sh3:
+    <<: *mongod-lite
+    command: mongod --shardsvr --replSet sh3 --port 27018 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 256
+    volumes: ['lite-sh3:/data/db']
+  lite-cfg:
+    <<: *mongod-lite
+    command: mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --wiredTigerCacheSizeGB 0.25 --oplogSize 128
+    volumes: ['lite-cfg:/data/db']
+  lite-mongos:
+    <<: *mongod-lite
+    command: mongos --configdb cfg/lite-cfg:27019 --port 27017 --bind_ip_all
+    ports: ['127.0.0.1:${MONGOS_A_PORT:-27017}:27017']
+    depends_on: [lite-cfg]
+
+  # --- спільні для обох профілів
+  elasticsearch:
+    build: ./elasticsearch   # образ 8.13.4 + плагін analysis-ukrainian (потрібен інтернет при першій збірці)
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms${ES_HEAP:-512m} -Xmx${ES_HEAP:-512m}
+    ports: ['127.0.0.1:${ES_PORT:-9200}:9200']
+    volumes: ['es-data:/usr/share/elasticsearch/data']
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports: ['127.0.0.1:${REDIS_PORT:-6379}:6379']
+    volumes: ['redis-data:/data']
+    restart: unless-stopped
+
+volumes:
+  srvA-sh1:
+  srvA-sh3:
+  srvA-cfg:
+  srvB-sh1:
+  srvB-sh2:
+  srvB-cfg:
+  srvC-sh1:
+  srvC-sh2:
+  srvC-sh3:
+  srvD-sh2:
+  srvD-sh3:
+  srvD-cfg:
+  lite-sh1:
+  lite-sh2:
+  lite-sh3:
+  lite-cfg:
+  es-data:
+  redis-data:

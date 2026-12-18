@@ -221,3 +221,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- проєкт: архіви, IDE, ОС
+*.zip
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Project runtime artifacts
+logs/
+spill/
+spill-*/
+node_modules/
+results/
+.env.*
+!.env.example

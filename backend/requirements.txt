@@ -1,0 +1,21 @@
+fastapi
+uvicorn[standard]
+sse-starlette
+pydantic
+pydantic-settings
+pyyaml
+# БД. pymongo >= 4.9 містить асинхронний AsyncMongoClient.
+# elasticsearch < 9: клієнт 9.x не сумісний із сервером 8.x (версія в compose Артема).
+pymongo>=4.9
+elasticsearch[async]>=8.12,<9
+redis>=5
+neo4j
+# Нормалізація запитів для кешу (лематизація, як у Артема)
+pymorphy3>=2.0
+pymorphy3-dicts-uk>=2.4
+# Тести та навантаження
+pytest
+pytest-asyncio
+httpx
+fakeredis
+locust
