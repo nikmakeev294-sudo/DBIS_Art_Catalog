@@ -228,3 +228,12 @@ __marimo__/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Project runtime artifacts
+logs/
+spill/
+spill-*/
+node_modules/
+results/
+.env.*
+!.env.example
