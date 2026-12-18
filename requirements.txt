@@ -1,9 +1,0 @@
-pymongo>=4.6
-elasticsearch>=8.12,<9      # сервер ES 8.13: клієнт 9.x з ним НЕСУМІСНИЙ (у бекенді теж закріпити <9)
-redis>=5.0
-pymorphy3>=2.0
-pymorphy3-dicts-uk>=2.4
-# тести
-pytest>=8
-mongomock>=4.1
-pyyaml>=6.0
