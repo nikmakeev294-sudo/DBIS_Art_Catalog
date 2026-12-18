@@ -43,3 +43,16 @@ def make_artwork(seq: int, run_id: str = "run1", rng: random.Random | None = Non
         museum_id=museum_id,
         museum_name=museum_name,
     )
+
+
+def reference_data():
+    """Довідники (художники, музеї) для колекцій artists / museums із тих самих словників генератора."""
+    from app.domain.models import Artist, Museum
+
+    artists = [
+        Artist(id=i, name=n, country=c, style=s, birth_year=b, death_year=d,
+               biography=f"{n} ({b}-{d}), {c}. Представник напряму: {s}.")
+        for i, n, c, s, b, d in ARTISTS
+    ]
+    museums = [Museum(id=i, name=n, city=city, country=c) for i, n, city, c in MUSEUMS]
+    return artists, museums

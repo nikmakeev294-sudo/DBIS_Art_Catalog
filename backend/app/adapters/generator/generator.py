@@ -22,6 +22,7 @@ class Generator:
         self._generated = 0
         self._task: asyncio.Task | None = None
         self._rng = random.Random()
+        self._stopping = False
 
     @property
     def running(self) -> bool:
@@ -45,25 +46,30 @@ class Generator:
     def start(self) -> None:
         if self.running:
             return
+        self._stopping = False
         self._task = asyncio.create_task(self._run())
         log.info("Генератор запущено")
 
-    async def stop(self) -> None:
+    async def stop(self, timeout: float = 3.0) -> None:
+        """Просимо зупинитись після поточної пачки (щоб не обірвати передачу в чергу)."""
         if self._task is None:
             return
-        self._task.cancel()
+        self._stopping = True
         try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
+            await asyncio.wait_for(asyncio.shield(self._task), timeout)
+        except asyncio.TimeoutError:  # застряг на повній черзі: скасовуємо (елементи вже в черзі лишаються)
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
         self._task = None
         log.info("Генератор зупинено, всього: %s", self._generated)
 
     async def _run(self) -> None:
-        while True:
+        while not self._stopping:
             # розмір пачки: приблизно 1/10 секунди роботи, від 1 до 100
             n = max(1, min(100, int(self._bucket.rate / 10)))
             await self._bucket.acquire(n)
+            if self._stopping:
+                break
             batch = []
             for _ in range(n):
                 self._seq += 1

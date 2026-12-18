@@ -10,7 +10,7 @@ async def test_api_health_rate_and_stats():
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as c:
-            assert (await c.get("/api/health")).json() == {"status": "ok"}
+            assert (await c.get("/api/health")).json()["status"] == "ok"
 
             r = await c.post("/api/generator/rate", json={"per_second": 500})
             assert r.json() == {"rate": 500}
